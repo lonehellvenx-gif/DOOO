@@ -1,0 +1,131 @@
+name: Build DompetKu APK v3.2.0
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: build-dompetku-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test & Build APK
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: 1. Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 2. Siapkan Proyek Android
+        run: |
+          set -e
+          SETTINGS_FILE=$(find . -maxdepth 3 -name "settings.gradle.kts" | head -n 1)
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Mengekstrak $ZIP_FILE..."
+              unzip -o -q "$ZIP_FILE" -x ".github/*"
+              SETTINGS_FILE=$(find . -maxdepth 3 -name "settings.gradle.kts" | head -n 1)
+            fi
+          fi
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::settings.gradle.kts tidak ditemukan di repository maupun di file ZIP."
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Folder proyek terdeteksi: $PROJECT_DIR"
+
+      - name: 3. Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: 4. Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: 5. Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.7'
+
+      - name: 6. Konfigurasi Keystore (Opsional)
+        env:
+          KEYSTORE_B64: ${{ secrets.DOMPETKU_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.DOMPETKU_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.DOMPETKU_KEY_ALIAS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/dompetku.jks"
+            echo "DOMPETKU_KEYSTORE_PATH=$RUNNER_TEMP/dompetku.jks" >> "$GITHUB_ENV"
+            echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
+            SHA1=$(keytool -list -v -keystore "$RUNNER_TEMP/dompetku.jks" -alias "$KS_ALIAS" -storepass "$KS_PASS" 2>/dev/null | grep -m1 "SHA1:" | sed 's/.*SHA1: //') || true
+            echo "KEYSTORE_SHA1=${SHA1:-Tidak terbaca}" >> "$GITHUB_ENV"
+            echo "Mode: RELEASE (Fixed Keystore aktif)"
+          else
+            echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
+            echo "KEYSTORE_SHA1=Ephemeral Debug Keystore" >> "$GITHUB_ENV"
+            echo "::warning::DOMPETKU_KEYSTORE_BASE64 belum diisi. Build akan memakai mode DEBUG."
+          fi
+
+      - name: 7. Jalankan Unit Test
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle testDebugUnitTest --no-daemon --stacktrace
+
+      - name: 8. Build APK (${{ env.BUILD_VARIANT }})
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          DOMPETKU_KEYSTORE_PASSWORD: ${{ secrets.DOMPETKU_KEYSTORE_PASSWORD }}
+          DOMPETKU_KEY_ALIAS: ${{ secrets.DOMPETKU_KEY_ALIAS }}
+          DOMPETKU_KEY_PASSWORD: ${{ secrets.DOMPETKU_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ "$BUILD_VARIANT" = "release" ]; then
+            gradle assembleRelease --no-daemon --stacktrace
+            cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/DompetKu-v3.2.0.apk"
+          else
+            gradle assembleDebug --no-daemon --stacktrace
+            cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/DompetKu-v3.2.0.apk"
+          fi
+
+      - name: 9. Verifikasi APK & Ringkasan Build
+        run: |
+          APK_PATH="DompetKu-v3.2.0.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::$APK_PATH tidak ditemukan setelah build."
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$APK_PATH")
+          MB=$(awk -v s="$SIZE" 'BEGIN {printf "%.2f", s/1048576}')
+          echo "APK size: $SIZE bytes ($MB MB)"
+          [ "$SIZE" -gt 1048576 ] || { echo "::error::Ukuran APK terlalu kecil ($SIZE bytes)."; exit 1; }
+
+          {
+            echo "### Build DompetKu v3.2.0 Berhasil"
+            echo "| Keterangan | Nilai |"
+            echo "| :--- | :--- |"
+            echo "| Mode Build | \`$BUILD_VARIANT\` |"
+            echo "| Nama File | \`$APK_PATH\` |"
+            echo "| Ukuran | **$MB MB** ($SIZE bytes) |"
+            echo "| SHA-1 Keystore | \`$KEYSTORE_SHA1\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 10. Upload Laporan Test
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DompetKu-Test-Reports-v3.2.0
+          path: "**/app/build/reports/tests/**"
+          if-no-files-found: ignore
+
+      - name: 11. Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DompetKu-APK-v3.2.0
+          path: DompetKu-v3.2.0.apk
